@@ -9,7 +9,7 @@ llama-server launcher. Linux-first.
 export PATH="$HOME/.cargo/bin:$HOME/.local/bin:$PATH"  # non-login shells
 cd ~/llama-desktop
 npm run tauri dev          # dev app
-cd src-tauri && cargo test # unit tests (39, 2 network tests ignored)
+cd src-tauri && cargo test # unit tests (42, 4 network tests ignored)
 cargo test -- --ignored    # network tests
 ```
 
@@ -44,8 +44,42 @@ cargo test -- --ignored    # network tests
       shared runes store (lib/stores.svelte.ts: toasts, settings, profiles,
       status polling, server logs), all 4 pages rewritten
 - [x] npm run build clean (no warnings) after redesign; cargo test still 39 pass
+- [x] Split GGUF shards grouped as one model (models.rs: shard_prefix/
+      group_shards, LocalModel.paths/parts; UI shows "N parts" badge, delete
+      removes all parts)
+- [x] External server detection (external.rs: probes 8000/8080 + profile
+      ports, /health + /props + /v1/models; handles router instances). Server
+      page shows detected instances with Open Web UI button. Verified against
+      live port-8000 router server (network test passes)
+- [x] cargo test: 43 pass + 3 ignored network tests (incl. external detection)
+- [x] External server details panel (ServerPage): PID + command line +
+      /props config table + log tail (via /proc/<pid>/fd), get_server_details
+      command
+- [x] GPU-aware runtime install: detect_gpu (nvidia-smi -> cuda, lspci Intel
+      -> sycl, AMD -> vulkan, else cpu), backend dropdown on Runtime page,
+      .install-backend marker, current_runtime.installed_backend badge;
+      pick_asset filters by backend (cuda prefers 13.x, sycl prefers fp16,
+      CUDA also fetches cudart tarball); cargo test 42 pass + 4 ignored
+- [x] Svelte deprecation warnings fixed (class: directives -> array syntax,
+      <tr> in <tbody>, unused CSS); npm run build clean
+- [x] Host GPU: Intel Arc Pro B70 (Battlemage) dGPU + AMD Radeon 610M iGPU;
+      detect_gpu should report sycl
+- [x] ServerPage fixes: model file is a dropdown of downloaded local models
+      (listLocalModels, multi-part uses paths[0], custom path still allowed via
+      the Model path field); draft config moved to shared store
+      (draftProfile/loadProfileDraft/resetProfileDraft in stores.svelte.ts) so
+      it survives page navigation; GPU layers number input no longer overflows
+      the card (.grow min-width:0 + .row3 input width:100%)
 - [ ] Manual GUI verification of redesigned UI: settings, HF search, download
-      progress, server start/stop, log tail, Open Web UI, runtime tab
+      progress, server start/stop, log tail, Open Web UI, runtime tab,
+      detected-servers card + details panel, GPU card on Runtime page
+- [ ] Autonomous setup test: app installs managed runtime (sycl on this box) +
+      downloads a small model + starts server by itself
+      → Use **Qwen/Qwen3.5-0.8B-GGUF** (Q4_0 quant, ~537 MB single file)
+      → Steps: run `npm run tauri dev`, verify runtime installs to sycl backend,
+      search HF for "Qwen3.5-0.8B", download Q4_0 GGUF, create test profile
+      (port 18765), start server, check log tail shows "loaded model", verify
+      `/health` returns OK at localhost:18765, stop server
 - [x] git repo initialized (branch main), initial commit 92e8875; identity
       hsadhankar / 21954654+hsadhankar@users.noreply.github.com (local config)
 - [ ] Push to GitHub remote (needs gh auth or remote URL from user)
@@ -57,14 +91,18 @@ cargo test -- --ignored    # network tests
 - Commands (src/lib/api.ts): get_status, start_server {profile}, stop_server,
   get_log_tail {lines}, search_hf {query}, list_hf_files {repoId},
   download_model {repoId, file}, list_local_models, delete_model {path},
-  get_latest_release, get_current_runtime, install_release {tag},
-  get_settings, save_settings {settings}, pick_file
+  get_latest_release, get_current_runtime, detect_gpu, install_release {tag,
+  backend?}, get_settings, save_settings {settings}, pick_file, detect_servers,
+  get_server_details {port}
 - Settings = {models_dir, runtime_mode: "managed"|"custom", custom_binary,
   profiles: Vec<Profile>}
 - Frontend state: src/lib/stores.svelte.ts exports reactive state (const, not
   let - Svelte 5 forbids reassigning exported state; mutate fields in place).
   Exported `$state` + helper functions (loadSettings/persistSettings mutate)
-- CurrentRuntime = {path, version, installed_tag: Option<String>, is_custom}
+- CurrentRuntime = {path, version, installed_tag, installed_backend, is_custom}
+- GpuInfo = {backend: "cuda"|"vulkan"|"sycl"|"cpu", description: Option<String>}
+- Real release assets live under b<build> tags (latest b13368); the v1.2.0
+  tag release only has nightly-tag.txt and latest_release() follows it
 - ServerState is Arc-managed (ServerStateHandle); NOT Clone; get_status returns
   non-optional ServerStatus {running, command_line, pid}
 - build_args(profile) in server.rs is the testable arg builder; build_command
@@ -75,8 +113,10 @@ cargo test -- --ignored    # network tests
 - HF: search API filter=gguf sort=downloads limit=20; files from tree/main
   recursive, .gguf only; download resolve/main/<file> streamed to
   models_dir/<file with / -> __>
-- install_release: GH release by tag, asset llama-<tag>-bin-ubuntu-<x64|arm64>.
-  tar.gz, tar+flate2 extract into runtime dir, strip top dir
+- install_release(tag, backend?): GH release by tag; pick_asset selects
+  llama-<tag>-bin-ubuntu-<backend>-<arch>.tar.gz (CPU fallback for unknown
+  backend, cudart tarball for cuda), tar+flate2 extract, strip top dir,
+  writes .install-tag + .install-backend markers
 - Tests: all in-module #[cfg(test)]; env-mutating tests serialize on
   CONFIG_LOCK; network tests #[ignore = "network"]
 - server::start / models::download need AppHandle -> manual/GUI testing only

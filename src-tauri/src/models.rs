@@ -23,11 +23,16 @@ pub struct HfFile {
 
 #[derive(Debug, Serialize)]
 pub struct LocalModel {
+    /// Path to the first part. llama-server loads a split model from this.
     pub path: String,
+    /// All part paths; one entry for non-split models.
+    pub paths: Vec<String>,
     pub name: String,
     /// Path relative to the models dir, excluding the file name.
     /// Empty for files in the top level.
     pub dir: String,
+    /// Number of split parts.
+    pub parts: usize,
     pub size_bytes: u64,
 }
 
@@ -123,12 +128,11 @@ const MAX_SCAN_DEPTH: usize = 4;
 
 pub fn list_local() -> Result<Vec<LocalModel>, String> {
     let dir = config::models_dir();
-    let mut out = Vec::new();
+    let mut files = Vec::new();
     if dir.is_dir() {
-        walk(&dir, &dir, 0, &mut out)?;
+        walk(&dir, &dir, 0, &mut files)?;
     }
-    out.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(out)
+    Ok(group_shards(files))
 }
 
 fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut Vec<LocalModel>) -> Result<(), String> {
@@ -147,15 +151,71 @@ fn walk(root: &std::path::Path, dir: &std::path::Path, depth: usize, out: &mut V
             }
         } else if p.extension().map(|x| x == "gguf").unwrap_or(false) {
             let rel = p.parent().map(|d| d.strip_prefix(root).unwrap_or(d));
+            let path = p.to_string_lossy().into_owned();
             out.push(LocalModel {
                 name: e.file_name().to_string_lossy().into_owned(),
                 dir: rel.map(|r| r.to_string_lossy().into_owned()).unwrap_or_default(),
-                path: p.to_string_lossy().into_owned(),
+                path: path.clone(),
+                paths: vec![path],
+                parts: 1,
                 size_bytes: e.metadata().map_err(|e| e.to_string())?.len(),
             });
         }
     }
     Ok(())
+}
+
+// Returns Some(base) when the name looks like <base>-NNNNN-of-MMMMM.gguf
+// with the digit runs having the same length, e.g. "model" for
+// "model-00001-of-00002.gguf".
+fn shard_prefix(file_name: &str) -> Option<String> {
+    let stem = file_name.strip_suffix(".gguf")?;
+    let (head, total) = stem.split_once("-of-")?;
+    if !is_digits(total) {
+        return None;
+    }
+    let (base, index) = head.rsplit_once('-')?;
+    if is_digits(index) && index.len() == total.len() {
+        Some(base.to_string())
+    } else {
+        None
+    }
+}
+
+fn is_digits(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
+}
+
+// Merges split GGUF files (-00001-of-00002.gguf etc.) into one entry per model.
+fn group_shards(models: Vec<LocalModel>) -> Vec<LocalModel> {
+    use std::collections::BTreeMap;
+    let mut groups: BTreeMap<(String, String), Vec<LocalModel>> = BTreeMap::new();
+    let mut out = Vec::new();
+    for m in models {
+        match shard_prefix(&m.name) {
+            Some(prefix) => groups.entry((m.dir.clone(), prefix)).or_default().push(m),
+            None => out.push(m),
+        }
+    }
+    for ((_, prefix), mut members) in groups {
+        if members.len() == 1 {
+            out.push(members.pop().unwrap());
+            continue;
+        }
+        members.sort_by(|a, b| a.path.cmp(&b.path));
+        let size_bytes = members.iter().map(|m| m.size_bytes).sum();
+        let paths: Vec<String> = members.iter().map(|m| m.path.clone()).collect();
+        out.push(LocalModel {
+            path: paths[0].clone(),
+            name: prefix,
+            dir: members[0].dir.clone(),
+            parts: members.len(),
+            size_bytes,
+            paths,
+        });
+    }
+    out.sort_by(|a, b| a.path.cmp(&b.path));
+    out
 }
 
 pub fn delete_local(path: &str) -> Result<(), String> {
@@ -215,15 +275,37 @@ mod tests {
         std::fs::create_dir_all(&hidden).unwrap();
         std::fs::write(hidden.join("secret.gguf"), b"s").unwrap();
         let out = list_local().unwrap();
-        assert_eq!(out.len(), 3);
+        // the two shards are one entry, plus top.gguf
+        assert_eq!(out.len(), 2);
         let names: Vec<&str> = out.iter().map(|m| m.name.as_str()).collect();
-        assert!(names.contains(&"model-00001-of-00002.gguf"));
-        assert!(names.contains(&"model-00002-of-00002.gguf"));
+        assert!(names.contains(&"model"));
+        assert!(names.contains(&"top.gguf"));
         assert!(!names.contains(&"secret.gguf"));
-        let m = out.iter().find(|m| m.name == "top.gguf").unwrap();
-        assert_eq!(m.dir, "");
-        let n = out.iter().find(|m| m.name == "model-00001-of-00002.gguf").unwrap();
-        assert_eq!(n.dir, "Qwen4-35B/parts");
+        let t = out.iter().find(|m| m.name == "top.gguf").unwrap();
+        assert_eq!(t.dir, "");
+        assert_eq!(t.parts, 1);
+        let m = out.iter().find(|m| m.name == "model").unwrap();
+        assert_eq!(m.dir, "Qwen4-35B/parts");
+        assert_eq!(m.parts, 2);
+        assert_eq!(m.size_bytes, 10);
+        assert_eq!(m.paths.len(), 2);
+        assert!(m.path.ends_with("model-00001-of-00002.gguf"));
+    }
+
+    #[test]
+    fn shard_prefix_detection() {
+        assert_eq!(shard_prefix("model-00001-of-00002.gguf").as_deref(), Some("model"));
+        assert_eq!(
+            shard_prefix("Qwen4-35B-A3B-UD-Q4_K_M-00001-of-00002.gguf").as_deref(),
+            Some("Qwen4-35B-A3B-UD-Q4_K_M")
+        );
+        assert_eq!(shard_prefix("plain.gguf"), None);
+        // digit runs must have equal length
+        assert_eq!(shard_prefix("m-1-of-00002.gguf"), None);
+        assert_eq!(shard_prefix("m-00001-of-2.gguf"), None);
+        // non-digit parts
+        assert_eq!(shard_prefix("m-x-of-y.gguf"), None);
+        assert_eq!(shard_prefix("m-of-00002.gguf"), None);
     }
 
     #[test]

@@ -71,6 +71,31 @@ export function removeProfile(name: string) {
   });
 }
 
+// ---- server config draft (shared, survives page navigation) ----
+
+export function blankProfile(): Profile {
+  return {
+    name: "",
+    model: "",
+    port: 8080,
+    ctx_size: 4096,
+    gpu_layers: -1,
+    threads: 0,
+    extra_args: "",
+  };
+}
+
+export const draftProfile = $state<Profile>(blankProfile());
+
+export function resetProfileDraft() {
+  Object.assign(draftProfile, blankProfile());
+}
+
+export function loadProfileDraft(name: string) {
+  const p = settings.profiles.find((x) => x.name === name);
+  Object.assign(draftProfile, p ? { ...p } : blankProfile());
+}
+
 // ---- server status (polled) ----
 
 export const serverStatus = $state<ServerStatus>({

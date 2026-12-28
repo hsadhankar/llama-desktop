@@ -35,14 +35,20 @@
   });
 
   function refreshLocal() {
-    listLocalModels().then((l) => (local = l)).catch(() => {});
+    listLocalModels().then((l) => {
+      local = l;
+      updateDownloadedKeys(l);
+    }).catch(() => {});
   }
 
   refreshLocal();
 
   async function search() {
     const q = query.trim();
-    if (!q) return;
+    if (!q) {
+      clearSearch();
+      return;
+    }
     searching = true;
     searched = true;
     try {
@@ -53,6 +59,23 @@
     } finally {
       searching = false;
     }
+  }
+
+  function clearSearch() {
+    query = "";
+    results = [];
+    searched = false;
+    openRepo = null;
+  }
+
+  // file keys already present in the local models dir
+  let downloadedKeys = $state<Set<string>>(new Set());
+  function updateDownloadedKeys(list: LocalModel[]) {
+    const keys = new Set<string>();
+    for (const m of list) {
+      for (const p of m.paths) keys.add(p.split("/").pop() || p);
+    }
+    downloadedKeys = keys;
   }
 
   async function toggleFiles(repoId: string) {
@@ -94,10 +117,13 @@
     }
   }
 
-  async function doDelete(path: string) {
+  async function doDelete(m: LocalModel) {
     try {
-      await deleteModel(path);
-      toast("Model deleted", "success");
+      // split models: delete every part
+      for (const p of m.paths) {
+        await deleteModel(p);
+      }
+      toast(m.parts > 1 ? `Model deleted (${m.parts} parts)` : "Model deleted", "success");
       confirmDelete = null;
       refreshLocal();
     } catch (e) {
@@ -128,12 +154,19 @@
 
   <div class="card">
     <div class="search-row">
-      <input
-        class="grow"
-        placeholder="Search Hugging Face, e.g. Qwen GGUF..."
-        bind:value={query}
-        onkeydown={(e) => e.key === "Enter" && search()}
-      />
+      <div class="input-wrap grow">
+        <input
+          placeholder="Search Hugging Face, e.g. Qwen GGUF..."
+          bind:value={query}
+          onkeydown={(e) => {
+            if (e.key === "Enter") search();
+            if (query === "" && e.key === "Backspace") clearSearch();
+          }}
+        />
+        {#if query !== ""}
+          <button class="clear-btn" onclick={clearSearch} title="Clear search">&#10005;</button>
+        {/if}
+      </div>
       <button class="btn" onclick={search} disabled={searching}>
         {#if searching}<span class="spinner"></span>{:else}Search{/if}
       </button>
@@ -177,6 +210,9 @@
                       <span class="file-size">{formatSize(progress[f.key].done)} / {formatSize(progress[f.key].total)}</span>
                     {:else if downloading.has(f.key)}
                       <span class="badge accent"><span class="spinner"></span> starting...</span>
+                    {:else if downloadedKeys.has(f.key)}
+                      <span class="badge green">&#10003; downloaded</span>
+                      <button class="btn secondary small" onclick={() => download(r.id, f.path)}>Download again</button>
                     {:else}
                       <button class="btn small" onclick={() => download(r.id, f.path)}>Download</button>
                     {/if}
@@ -207,13 +243,14 @@
           <div class="file-row">
             <div class="file-info">
               <span class="file-name">{m.name}</span>
+              {#if m.parts > 1}<span class="badge accent">{m.parts} parts</span>{/if}
               {#if m.dir}<span class="file-size">{m.dir}</span>{/if}
               <span class="file-size">{formatSize(m.size_bytes)}</span>
             </div>
             <div class="row">
               {#if confirmDelete === m.path}
-                <span class="tiny">Delete this file?</span>
-                <button class="btn danger small" onclick={() => doDelete(m.path)}>Yes, delete</button>
+                <span class="tiny">{m.parts > 1 ? `Delete all ${m.parts} parts?` : "Delete this file?"}</span>
+                <button class="btn danger small" onclick={() => doDelete(m)}>Yes, delete</button>
                 <button class="btn secondary small" onclick={() => (confirmDelete = null)}>Cancel</button>
               {:else}
                 <button class="btn danger small" onclick={() => (confirmDelete = m.path)}>Delete</button>
@@ -231,7 +268,24 @@
   .page-head { display: flex; justify-content: space-between; align-items: flex-start; }
 
   .search-row { display: flex; gap: 0.6rem; }
-  .grow { flex: 1; }
+  .grow { flex: 1; min-width: 0; }
+
+  .input-wrap { position: relative; display: flex; }
+  .input-wrap input { width: 100%; padding-right: 2.2rem; }
+  .clear-btn {
+    position: absolute;
+    right: 0.4rem;
+    top: 50%;
+    transform: translateY(-50%);
+    background: none;
+    border: none;
+    color: var(--text-dim);
+    cursor: pointer;
+    font-size: 0.9rem;
+    padding: 0.2rem 0.4rem;
+    border-radius: 4px;
+  }
+  .clear-btn:hover { color: var(--text); background: var(--border); }
 
   .card-title { font-weight: 650; font-size: 1rem; }
   .row-between { display: flex; justify-content: space-between; align-items: center; margin-bottom: 1rem; }

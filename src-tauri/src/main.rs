@@ -6,6 +6,7 @@ use tauri::Manager;
 use tauri_plugin_dialog::DialogExt;
 
 mod config;
+mod external;
 mod models;
 mod runtime;
 mod server;
@@ -32,6 +33,8 @@ async fn main() {
             stop_server,
             get_status,
             get_log_tail,
+            detect_servers,
+            get_server_details,
             // models
             search_hf,
             list_hf_files,
@@ -41,7 +44,8 @@ async fn main() {
             // runtime
             get_latest_release,
             get_current_runtime,
-            install_release
+            install_release,
+            detect_gpu
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
@@ -98,6 +102,16 @@ fn get_log_tail(state: tauri::State<'_, Arc<server::ServerState>>, lines: usize)
     server::log_tail(state.inner().clone(), lines)
 }
 
+#[tauri::command]
+async fn detect_servers() -> Vec<external::DetectedServer> {
+    external::detect().await
+}
+
+#[tauri::command]
+async fn get_server_details(port: u16) -> Result<external::ServerDetails, String> {
+    external::details(port).await
+}
+
 // --- models ---
 
 #[tauri::command]
@@ -143,6 +157,15 @@ fn get_current_runtime() -> runtime::CurrentRuntime {
 }
 
 #[tauri::command]
-async fn install_release(tag: String) -> Result<(), String> {
-    runtime::install_release(&tag).await
+async fn install_release(
+    app: tauri::AppHandle,
+    tag: String,
+    backend: Option<String>,
+) -> Result<(), String> {
+    runtime::install_release(app, &tag, backend.as_deref()).await
+}
+
+#[tauri::command]
+fn detect_gpu() -> runtime::GpuInfo {
+    runtime::detect_gpu()
 }

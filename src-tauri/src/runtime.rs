@@ -1,5 +1,8 @@
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
+use serde_json::json;
 use std::path::PathBuf;
+use tauri::{AppHandle, Emitter};
 
 use crate::config;
 
@@ -9,8 +12,19 @@ pub struct CurrentRuntime {
     pub path: Option<String>,
     /// Tag of the release installed by the app, if any.
     pub installed_tag: Option<String>,
+    /// GPU backend of the managed install (cpu/cuda/vulkan/sycl/rocm/openvino), if any.
+    pub installed_backend: Option<String>,
     /// Whether a custom binary is configured (managed updates do not apply).
     pub is_custom: bool,
+}
+
+/// GPU detection result used to pick the matching llama.cpp build.
+#[derive(Debug, Serialize)]
+pub struct GpuInfo {
+    /// Detected backend: "cuda", "vulkan", "sycl" or "cpu".
+    pub backend: &'static str,
+    /// Human-readable GPU name, when one could be obtained.
+    pub description: Option<String>,
 }
 
 /// Marker file written by install_release so we know which tag is installed.
@@ -18,8 +32,73 @@ fn install_tag_path() -> PathBuf {
     config::runtime_dir().join(".install-tag")
 }
 
+fn install_backend_path() -> PathBuf {
+    config::runtime_dir().join(".install-backend")
+}
+
 pub fn installed_tag() -> Option<String> {
     std::fs::read_to_string(install_tag_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+fn installed_backend() -> Option<String> {
+    std::fs::read_to_string(install_backend_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Detect the GPU by running nvidia-smi / lspci, and map it to a llama.cpp
+/// backend: NVIDIA -> cuda, Intel -> sycl, AMD -> vulkan, otherwise cpu.
+pub fn detect_gpu() -> GpuInfo {
+    if let Ok(out) = std::process::Command::new("nvidia-smi")
+        .args(["--query-gpu=name", "--format=csv,noheader"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            if let Some(name) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return GpuInfo {
+                    backend: "cuda",
+                    description: Some(name.to_string()),
+                };
+            }
+        }
+    }
+    if let Ok(out) = std::process::Command::new("lspci").output() {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let displays: Vec<&str> = text
+                .lines()
+                .filter(|l| l.contains("VGA") || l.contains("Display") || l.contains("3D"))
+                .collect();
+            // prefer a discrete Intel GPU (Arc) over an AMD iGPU
+            if displays.iter().any(|l| l.contains("Intel")) {
+                return GpuInfo {
+                    backend: "sycl",
+                    description: displays
+                        .iter()
+                        .find(|l| l.contains("Intel"))
+                        .map(|l| lspci_name(l))
+                        .filter(|n| !n.is_empty()),
+                };
+            }
+            if let Some(line) = displays.iter().find(|l| l.contains("AMD") || l.contains("ATI")) {
+                return GpuInfo {
+                    backend: "vulkan",
+                    description: Some(lspci_name(line)).filter(|n| !n.is_empty()),
+                };
+            }
+        }
+    }
+    GpuInfo {
+        backend: "cpu",
+        description: None,
+    }
+}
+
+/// Strip the "03:00.0 VGA compatible controller: " prefix from an lspci line.
+fn lspci_name(line: &str) -> String {
+    match line.split_once("controller: ") {
+        Some((_, rest)) => rest.trim().to_string(),
+        None => line.trim().to_string(),
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -79,17 +158,20 @@ pub fn current_runtime() -> CurrentRuntime {
         let s = config::load_settings();
         s.runtime_mode == "custom" && !s.custom_binary.is_empty()
     };
+    let backend = if is_custom { None } else { installed_backend() };
     match server_binary() {
         Ok(p) => CurrentRuntime {
             version: read_version(&p),
             path: Some(p.to_string_lossy().into_owned()),
             installed_tag: if is_custom { None } else { installed_tag() },
+            installed_backend: backend,
             is_custom,
         },
         Err(_) => CurrentRuntime {
             version: None,
             path: None,
             installed_tag: if is_custom { None } else { installed_tag() },
+            installed_backend: backend,
             is_custom,
         },
     }
@@ -162,8 +244,39 @@ fn ubuntu_asset_suffix() -> &'static str {
     }
 }
 
-/// Download the Linux tarball for `tag` (e.g. b13368) and extract it into the runtime dir.
-pub async fn install_release(tag: &str) -> Result<(), String> {
+/// Pick the ubuntu tarball matching `backend` from a release's asset names.
+/// Falls back to the CPU build when the requested backend has no asset.
+pub fn pick_asset(names: &[String], backend: &str, tag: &str) -> Option<String> {
+    let suffix = ubuntu_asset_suffix();
+    let pre = format!("llama-{}-bin-ubuntu-", tag);
+    let cpu = format!("{}{}.tar.gz", pre, suffix);
+    let candidates: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with(&pre) && n.ends_with(&format!("{}.tar.gz", suffix)))
+        .filter(|n| !n.contains("s390x") && !n.contains("zdnn"))
+        .collect();
+    let find = |sub: &str| {
+        candidates
+            .iter()
+            .find(|n| n.contains(sub))
+            .map(|n| n.to_string())
+    };
+    let pick = match backend {
+        "cuda" => find("cuda-13").or_else(|| find("cuda-12")),
+        "vulkan" => find("vulkan"),
+        "sycl" => find("sycl-fp16").or_else(|| find("sycl-fp32")),
+        "rocm" => find("rocm-"),
+        "openvino" => find("openvino"),
+        _ => None,
+    };
+    Some(pick.unwrap_or(cpu))
+}
+
+/// Download the Linux tarball for `tag` (e.g. b13368) with the given GPU
+/// backend (cpu/cuda/vulkan/sycl/rocm/openvino) and extract it into the
+/// runtime dir. Emits "runtime-install-progress" while downloading.
+pub async fn install_release(app: AppHandle, tag: &str, backend: Option<&str>) -> Result<(), String> {
+    let backend = backend.unwrap_or("cpu");
     let client = gh_client();
     let rel: GhRelease = gh_get(
         &client,
@@ -173,26 +286,41 @@ pub async fn install_release(tag: &str) -> Result<(), String> {
     .json()
     .await
     .map_err(|e| e.to_string())?;
-    let suffix = ubuntu_asset_suffix();
-    let wanted = format!("llama-{}-bin-ubuntu-{}.tar.gz", tag, suffix);
-    let asset = rel
-        .assets
-        .iter()
-        .find(|a| a.name == wanted)
-        .ok_or_else(|| format!("release {} has no asset {} for this architecture", tag, wanted))?;
-    let url = format!(
-        "https://github.com/ggml-org/llama.cpp/releases/download/{}/{}",
-        tag, asset.name
-    );
-    let bytes = gh_get(&client, &url)
-        .await?
-        .bytes()
-        .await
-        .map_err(|e| e.to_string())?;
+    let names: Vec<String> = rel.assets.iter().map(|a| a.name.clone()).collect();
+    let asset = pick_asset(&names, backend, tag)
+        .ok_or_else(|| format!("release {} has no ubuntu asset for this architecture", tag))?;
+    let base = format!("https://github.com/ggml-org/llama.cpp/releases/download/{}", tag);
+    let bytes = download_asset(&app, &client, &format!("{}/{}", base, asset)).await?;
     let dest = config::runtime_dir();
     extract_tar_gz(&bytes, &dest)?;
+    // cuda builds need the separate cudart runtime libs
+    if backend == "cuda" {
+        let cudart = format!("cudart-{}", asset);
+        if names.contains(&cudart) {
+            let bytes = download_asset(&app, &client, &format!("{}/{}", base, cudart)).await?;
+            extract_tar_gz(&bytes, &dest)?;
+        }
+    }
     std::fs::write(install_tag_path(), tag).map_err(|e| e.to_string())?;
+    std::fs::write(install_backend_path(), backend).map_err(|e| e.to_string())?;
+    let _ = app.emit("runtime-install-progress", json!({ "done": 1, "total": 1 }));
     Ok(())
+}
+
+/// Download a release asset with progress events.
+async fn download_asset(app: &AppHandle, client: &reqwest::Client, url: &str) -> Result<Vec<u8>, String> {
+    let resp = gh_get(client, url).await?;
+    let total = resp.content_length().unwrap_or(0);
+    let mut stream = resp.bytes_stream();
+    let mut done: u64 = 0;
+    let mut buf: Vec<u8> = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|e| e.to_string())?;
+        done += chunk.len() as u64;
+        buf.extend_from_slice(&chunk);
+        let _ = app.emit("runtime-install-progress", json!({ "done": done, "total": total }));
+    }
+    Ok(buf)
 }
 
 /// Extract a tar.gz, stripping the single top-level directory so files land
@@ -208,6 +336,10 @@ fn extract_tar_gz(bytes: &[u8], dest: &std::path::Path) -> Result<(), String> {
             continue;
         }
         let target = dest.join(&rel);
+        // remove first so a running binary can be replaced (ETXTBSY on truncate)
+        if target.is_file() {
+            std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        }
         if let Some(parent) = target.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -352,6 +484,57 @@ mod tests {
             _ => "",
         };
         assert_eq!(ubuntu_asset_suffix(), expected);
+    }
+
+    fn real_assets(tag: &str) -> Vec<String> {
+        [
+            "-x64",
+            "-cuda-12.8-x64",
+            "-cuda-13.5-x64",
+            "-cuda-13.5-arm64",
+            "-vulkan-x64",
+            "-sycl-fp16-x64",
+            "-sycl-fp32-x64",
+            "-openvino-2026.5.1-x64",
+            "-rocm-10.0-x64",
+            "-arm64",
+            "-26.04-s390x",
+        ]
+        .iter()
+        .map(|s| format!("llama-{}-bin-ubuntu{}.tar.gz", tag, s))
+        .chain(std::iter::once(format!(
+            "cudart-llama-{}-bin-ubuntu-cuda-13.5-x64.tar.gz",
+            tag
+        )))
+        .collect()
+    }
+
+    #[test]
+    fn pick_asset_backends() {
+        // on non-x64 hosts pick_asset filters by arch suffix, so only assert
+        // the cpu pick plus the exact-match behavior for the current arch
+        let tag = "b13368";
+        let names = real_assets(tag);
+        let picked = pick_asset(&names, "cpu", tag).unwrap();
+        let suffix = ubuntu_asset_suffix();
+        assert_eq!(picked, format!("llama-{}-bin-ubuntu-{}.tar.gz", tag, suffix));
+        // unknown backend falls back to cpu
+        assert_eq!(pick_asset(&names, "tpu", tag).unwrap(), picked);
+        // cuda prefers 13.x when available (x64 hosts only; arm has 13.5 too)
+        if suffix == "x64" {
+            assert_eq!(
+                pick_asset(&names, "cuda", tag).unwrap(),
+                format!("llama-{}-bin-ubuntu-cuda-13.5-x64.tar.gz", tag)
+            );
+            assert_eq!(
+                pick_asset(&names, "vulkan", tag).unwrap(),
+                format!("llama-{}-bin-ubuntu-vulkan-x64.tar.gz", tag)
+            );
+            assert_eq!(
+                pick_asset(&names, "sycl", tag).unwrap(),
+                format!("llama-{}-bin-ubuntu-sycl-fp16-x64.tar.gz", tag)
+            );
+        }
     }
 
     #[test]
