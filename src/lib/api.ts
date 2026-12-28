@@ -117,6 +117,8 @@ export interface Settings {
   runtime_mode: "managed" | "custom";
   custom_binary: string;
   profiles: Profile[];
+  /** Name of a profile whose server starts automatically on app launch. */
+  autostart_profile: string;
 }
 
 export const getSettings = () => invoke<Settings>("get_settings");

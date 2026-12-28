@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use tauri::Manager;
+use tauri::{Emitter, Manager};
 use tauri_plugin_dialog::DialogExt;
 
 mod config;
@@ -10,6 +10,7 @@ mod external;
 mod models;
 mod runtime;
 mod server;
+mod tray;
 
 #[cfg(test)]
 mod testutil;
@@ -20,7 +21,43 @@ async fn main() {
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
         .setup(|app| {
-            app.manage(Arc::new(server::ServerState::default()));
+            let state = Arc::new(server::ServerState::default());
+            app.manage(state.clone());
+
+            // autostart: launch the server for the configured profile, if any
+            let settings = config::load_settings();
+            if let Some(profile) = settings
+                .profiles
+                .iter()
+                .find(|p| p.name == settings.autostart_profile)
+                .cloned()
+            {
+                let handle = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Err(e) = server::start(handle.clone(), state, profile).await {
+                        // surface the failure in the Server page's log panel
+                        let _ = handle.emit(
+                            "server-log",
+                            format!("[llama-desktop] autostart failed: {e}"),
+                        );
+                    }
+                });
+            }
+            // system tray: show/hide window, quit app
+            let tray_built = tray::setup(app).is_ok();
+
+            // closing the window minimizes to tray (only when tray is up,
+            // otherwise there would be no way to get the window back)
+            if tray_built {
+                if let Some(win) = app.get_webview_window("main") {
+                    win.clone().on_window_event(move |event| {
+                        if let tauri::WindowEvent::CloseRequested { api, .. } = event {
+                            api.prevent_close();
+                            let _ = win.hide();
+                        }
+                    });
+                }
+            }
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![

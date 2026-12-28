@@ -13,6 +13,9 @@ pub struct Settings {
     pub custom_binary: String,
     /// Saved server configurations.
     pub profiles: Vec<crate::server::Profile>,
+    /// Name of a profile whose server should start automatically on app
+    /// launch. Empty or unknown names mean "don't autostart".
+    pub autostart_profile: String,
 }
 
 pub fn app_dir() -> PathBuf {
@@ -92,6 +95,7 @@ mod tests {
             models_dir: "~/some models".into(),
             runtime_mode: "custom".into(),
             custom_binary: "/usr/bin/llama-server".into(),
+            autostart_profile: "test".into(),
             profiles: vec![crate::server::Profile {
                 name: "test".into(),
                 model: "/m.gguf".into(),
@@ -107,6 +111,7 @@ mod tests {
         assert_eq!(loaded.models_dir, s.models_dir);
         assert_eq!(loaded.runtime_mode, s.runtime_mode);
         assert_eq!(loaded.custom_binary, s.custom_binary);
+        assert_eq!(loaded.autostart_profile, "test");
         assert_eq!(loaded.profiles.len(), 1);
         assert_eq!(loaded.profiles[0].name, "test");
     }

@@ -5,6 +5,7 @@
   let modelsDir = $state(settings.models_dir);
   let mode = $state<"managed" | "custom">(settings.runtime_mode);
   let customBinary = $state(settings.custom_binary);
+  let autostart = $state(settings.autostart_profile);
   let saving = $state(false);
 
   $effect(() => {
@@ -12,6 +13,7 @@
     modelsDir = settings.models_dir;
     mode = settings.runtime_mode;
     customBinary = settings.custom_binary;
+    autostart = settings.autostart_profile;
   });
 
   async function browse() {
@@ -31,6 +33,7 @@
         models_dir: modelsDir.trim(),
         runtime_mode: mode,
         custom_binary: customBinary.trim(),
+        autostart_profile: autostart,
       });
       toast("Settings saved", "success");
     } catch (e) {
@@ -82,6 +85,20 @@
         <small>Must exist and be executable.</small>
       </label>
     {/if}
+  </div>
+
+  <div class="card">
+    <div class="card-title">On launch</div>
+    <label class="field">
+      <span>Start server automatically</span>
+      <select bind:value={autostart}>
+        <option value="">Don't start a server</option>
+        {#each settings.profiles as p (p.name)}
+          <option value={p.name}>{p.name}</option>
+        {/each}
+      </select>
+      <small>Pick a server profile to start automatically when the app opens. Takes effect next launch.</small>
+    </label>
   </div>
 
   <button class="btn save" onclick={save} disabled={saving}>

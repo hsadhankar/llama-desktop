@@ -33,6 +33,7 @@ export const settings = $state<Settings>({
   runtime_mode: "managed",
   custom_binary: "",
   profiles: [],
+  autostart_profile: "",
 });
 
 function applySettings(next: Settings) {
@@ -40,6 +41,7 @@ function applySettings(next: Settings) {
   settings.runtime_mode = next.runtime_mode;
   settings.custom_binary = next.custom_binary;
   settings.profiles = next.profiles;
+  settings.autostart_profile = next.autostart_profile;
 }
 
 export async function loadSettings() {
@@ -68,6 +70,8 @@ export function removeProfile(name: string) {
   persistSettings({
     ...settings,
     profiles: settings.profiles.filter((p) => p.name !== name),
+    autostart_profile:
+      settings.autostart_profile === name ? "" : settings.autostart_profile,
   });
 }
 
