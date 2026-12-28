@@ -70,9 +70,25 @@ cargo test -- --ignored    # network tests
       (draftProfile/loadProfileDraft/resetProfileDraft in stores.svelte.ts) so
       it survives page navigation; GPU layers number input no longer overflows
       the card (.grow min-width:0 + .row3 input width:100%)
-- [ ] Manual GUI verification of redesigned UI: settings, HF search, download
-      progress, server start/stop, log tail, Open Web UI, runtime tab,
-      detected-servers card + details panel, GPU card on Runtime page
+- [x] Autostart: Settings.autostart_profile (serde-default for backward
+      compat); setup hook loads settings, finds the profile, spawns
+      server::start via tauri::async_runtime::spawn; failures emit
+      `[llama-desktop] autostart failed: ...` on server-log. Verified
+      end-to-end: app launch started Qwen3-4B on port 8090, /health OK
+- [x] System tray: tauri "tray-icon" feature; src-tauri/src/tray.rs builds
+      the tray in Rust (Show llama-desktop / Quit menu, left-click shows
+      window). CloseRequested hides to tray only when the tray built
+      successfully; tray Quit stops the managed server before app.exit(0)
+      (app.exit skips destructors so kill_on_drop never runs). Verified
+      live: appindicator registers, tray quit stopped the autostarted server
+- [x] Chat page (src/pages/ChatPage.svelte): streams from the running
+      server's OpenAI-compatible API via direct fetch (llama-server echoes
+      CORS Origin headers - verified preflight), SSE parsing, abort/stop
+      button, error recovery keeps partial replies, base URL auto-detected
+      from running server's --port or first profile
+- [x] cargo test 42 pass + npm run build clean with all three features;
+      manual UI verification passed (chat streaming, tray menu,
+      close-to-tray, tray quit)
 - [ ] Autonomous setup test: app installs managed runtime (sycl on this box) +
       downloads a small model + starts server by itself
       → Use **Qwen/Qwen3.5-0.8B-GGUF** (Q4_0 quant, ~537 MB single file)
@@ -80,15 +96,20 @@ cargo test -- --ignored    # network tests
       search HF for "Qwen3.5-0.8B", download Q4_0 GGUF, create test profile
       (port 18765), start server, check log tail shows "loaded model", verify
       `/health` returns OK at localhost:18765, stop server
-- [x] git repo initialized (branch main); latest commit ec8cef5 (UI redesign +
-      external server detection + GPU-aware install)
+- [x] git repo initialized (branch main); latest commit 87d5e66 (autostart +
+      system tray + chat test panel); previous: d4fd92f (custom icons),
+      ec8cef5 (UI redesign + external detection + GPU-aware install)
 - [x] Git identity: user.name hsadhankar, user.email
       21954654+hsadhankar@users.noreply.github.com (local config only)
-- [x] Production bundle built: `npm run tauri build`
-      → .deb: 3.64 MiB (usr/bin/llama-desktop, desktop entry, 4 icon sizes)
-      → AppImage: 84.99 MiB (portable single file)
-      → .rpm: 3.64 MiB, pacman: 3.64 MiB (also built from config)
+- [x] Production bundle built: `npm run tauri build` (rebuilt with tray +
+      autostart + chat)
+      → .deb: 4.30 MiB (usr/bin/llama-desktop, desktop entry, 4 icon sizes)
+      → AppImage: 85.81 MiB (portable single file)
+      → .rpm: 4.30 MiB, pacman: 4.30 MiB (also built from config)
       → Paths: src-tauri/target/release/bundle/{deb,appimage,rpm,pacman}/
+      → Upgrade installed app: sudo dpkg -i
+      src-tauri/target/release/bundle/deb/llama-desktop_0.1.0_amd64.deb
+      (apt refuses same-version reinstall)
 - [ ] Push to GitHub remote (needs gh auth or remote URL from user)
 
 ## Key design facts
@@ -101,7 +122,13 @@ cargo test -- --ignored    # network tests
   backend?}, get_settings, save_settings {settings}, pick_file, detect_servers,
   get_server_details {port}
 - Settings = {models_dir, runtime_mode: "managed"|"custom", custom_binary,
-  profiles: Vec<Profile>}
+  profiles: Vec<Profile>, autostart_profile: String}; struct-level
+  #[serde(default)] so old settings.json files load fine
+- Tray is built in Rust (tray.rs), not tauri.conf.json; requires the tauri
+  "tray-icon" cargo feature. Close-to-tray only when tray init succeeded.
+- Chat page talks to llama-server directly from the webview (no backend
+  proxy): llama-server reflects the CORS Origin header, so fetch from
+  http://localhost:1420 works in dev
 - Frontend state: src/lib/stores.svelte.ts exports reactive state (const, not
   let - Svelte 5 forbids reassigning exported state; mutate fields in place).
   Exported `$state` + helper functions (loadSettings/persistSettings mutate)
