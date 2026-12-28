@@ -46,7 +46,9 @@ cargo test -- --ignored    # network tests
 - [x] npm run build clean (no warnings) after redesign; cargo test still 39 pass
 - [ ] Manual GUI verification of redesigned UI: settings, HF search, download
       progress, server start/stop, log tail, Open Web UI, runtime tab
-- [ ] git init + initial commit (BLOCKED: need git user.name/user.email)
+- [x] git repo initialized (branch main), initial commit 92e8875; identity
+      hsadhankar / 21954654+hsadhankar@users.noreply.github.com (local config)
+- [ ] Push to GitHub remote (needs gh auth or remote URL from user)
 - [ ] Production bundle: npm run tauri build
 
 ## Key design facts
