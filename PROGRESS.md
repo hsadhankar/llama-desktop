@@ -80,10 +80,16 @@ cargo test -- --ignored    # network tests
       search HF for "Qwen3.5-0.8B", download Q4_0 GGUF, create test profile
       (port 18765), start server, check log tail shows "loaded model", verify
       `/health` returns OK at localhost:18765, stop server
-- [x] git repo initialized (branch main), initial commit 92e8875; identity
-      hsadhankar / 21954654+hsadhankar@users.noreply.github.com (local config)
+- [x] git repo initialized (branch main); latest commit ec8cef5 (UI redesign +
+      external server detection + GPU-aware install)
+- [x] Git identity: user.name hsadhankar, user.email
+      21954654+hsadhankar@users.noreply.github.com (local config only)
+- [x] Production bundle built: `npm run tauri build`
+      → .deb: 3.64 MiB (usr/bin/llama-desktop, desktop entry, 4 icon sizes)
+      → AppImage: 84.99 MiB (portable single file)
+      → .rpm: 3.64 MiB, pacman: 3.64 MiB (also built from config)
+      → Paths: src-tauri/target/release/bundle/{deb,appimage,rpm,pacman}/
 - [ ] Push to GitHub remote (needs gh auth or remote URL from user)
-- [ ] Production bundle: npm run tauri build
 
 ## Key design facts
 
