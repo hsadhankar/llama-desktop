@@ -308,11 +308,14 @@ mod tests {
         let d = rt.block_on(details(8000)).unwrap();
         // /props on the router instance always has a role
         assert!(d.config.iter().any(|c| c.key == "role"));
-        // the listening process should be found
-        assert!(d.pid.is_some());
-        if let Some(pid) = d.pid {
-            let cmd = read_cmdline(pid).expect("cmdline");
-            assert!(cmd.contains("llama-server"));
+        // the listening process should be found via /proc (linux only)
+        #[cfg(target_os = "linux")]
+        {
+            assert!(d.pid.is_some());
+            if let Some(pid) = d.pid {
+                let cmd = read_cmdline(pid).expect("cmdline");
+                assert!(cmd.contains("llama-server"));
+            }
         }
     }
 

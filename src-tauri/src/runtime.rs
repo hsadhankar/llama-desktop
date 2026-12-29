@@ -44,9 +44,29 @@ fn installed_backend() -> Option<String> {
     std::fs::read_to_string(install_backend_path()).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
 }
 
-/// Detect the GPU by running nvidia-smi / lspci, and map it to a llama.cpp
-/// backend: NVIDIA -> cuda, Intel -> sycl, AMD -> vulkan, otherwise cpu.
+/// Detect the GPU and map it to a llama.cpp backend:
+/// NVIDIA -> cuda, Intel -> sycl, AMD -> vulkan, Apple Silicon -> metal,
+/// otherwise cpu.
 pub fn detect_gpu() -> GpuInfo {
+    // nvidia-smi exists on Linux and Windows (CUDA toolkit)
+    if let Some(info) = detect_nvidia() {
+        return info;
+    }
+    #[cfg(windows)]
+    {
+        detect_gpu_windows()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        detect_gpu_macos()
+    }
+    #[cfg(not(any(windows, target_os = "macos")))]
+    {
+        detect_gpu_linux()
+    }
+}
+
+fn detect_nvidia() -> Option<GpuInfo> {
     if let Ok(out) = std::process::Command::new("nvidia-smi")
         .args(["--query-gpu=name", "--format=csv,noheader"])
         .output()
@@ -54,13 +74,79 @@ pub fn detect_gpu() -> GpuInfo {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
             if let Some(name) = text.lines().map(str::trim).find(|l| !l.is_empty()) {
+                return Some(GpuInfo {
+                    backend: "cuda",
+                    description: Some(name.to_string()),
+                });
+            }
+        }
+    }
+    None
+}
+
+/// Windows: query the display adapter names via PowerShell.
+#[cfg(windows)]
+fn detect_gpu_windows() -> GpuInfo {
+    let script = "Get-CimInstance Win32_VideoController | Select-Object -ExpandProperty Name";
+    if let Ok(out) = std::process::Command::new("powershell")
+        .args(["-NoProfile", "-Command", script])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            let names: Vec<&str> = text.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+            if let Some(name) = names.iter().find(|n| n.contains("NVIDIA")) {
                 return GpuInfo {
                     backend: "cuda",
                     description: Some(name.to_string()),
                 };
             }
+            if let Some(name) = names.iter().find(|n| n.contains("Intel")) {
+                return GpuInfo {
+                    backend: "sycl",
+                    description: Some(name.to_string()),
+                };
+            }
+            if let Some(name) = names.iter().find(|n| n.contains("AMD") || n.contains("ATI") || n.contains("Radeon")) {
+                return GpuInfo {
+                    backend: "vulkan",
+                    description: Some(name.to_string()),
+                };
+            }
         }
     }
+    GpuInfo {
+        backend: "cpu",
+        description: None,
+    }
+}
+
+/// macOS: Metal is always available; report the SoC/GPU name from
+/// system_profiler. The llama.cpp macOS build is Metal-only anyway.
+#[cfg(target_os = "macos")]
+fn detect_gpu_macos() -> GpuInfo {
+    let mut desc = None;
+    if let Ok(out) = std::process::Command::new("system_profiler")
+        .args(["SPDisplaysDataType"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            desc = text
+                .lines()
+                .map(str::trim)
+                .find_map(|l| l.strip_prefix("Chipset Model: "))
+                .map(|s| s.to_string());
+        }
+    }
+    GpuInfo {
+        backend: "metal",
+        description: desc,
+    }
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn detect_gpu_linux() -> GpuInfo {
     if let Ok(out) = std::process::Command::new("lspci").output() {
         if out.status.success() {
             let text = String::from_utf8_lossy(&out.stdout);
@@ -118,6 +204,15 @@ struct GhAsset {
     name: String,
 }
 
+/// Binary name (with platform suffix) inside the runtime dir.
+fn server_bin_names() -> &'static [&'static str] {
+    if cfg!(windows) {
+        &["llama-server.exe", "bin/llama-server.exe"]
+    } else {
+        &["llama-server", "bin/llama-server"]
+    }
+}
+
 /// Resolve the llama-server binary to use.
 pub fn server_binary() -> Result<PathBuf, String> {
     let s = config::load_settings();
@@ -129,23 +224,23 @@ pub fn server_binary() -> Result<PathBuf, String> {
         return Err(format!("custom binary not found: {}", s.custom_binary));
     }
     // managed mode: look for a binary in the runtime dir
-    for cand in ["llama-server", "bin/llama-server"] {
+    for cand in server_bin_names() {
         let p = config::runtime_dir().join(cand);
         if p.is_file() {
             return Ok(p);
         }
     }
     // fall back to a system-installed llama-server
-    if let Ok(path) = which("llama-server") {
+    if let Ok(path) = which(server_bin_names()[0]) {
         return Ok(path);
     }
     Err("no llama-server found; download a release on the llama.cpp tab or set a custom binary in Settings".into())
 }
 
 fn which(name: &str) -> Result<PathBuf, String> {
-    let path = std::env::var("PATH").unwrap_or_default();
-    for dir in path.split(':') {
-        let p = PathBuf::from(dir).join(name);
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    for dir in std::env::split_paths(&path) {
+        let p = dir.join(name);
         if p.is_file() {
             return Ok(p);
         }
@@ -244,9 +339,20 @@ fn ubuntu_asset_suffix() -> &'static str {
     }
 }
 
-/// Pick the ubuntu tarball matching `backend` from a release's asset names.
-/// Falls back to the CPU build when the requested backend has no asset.
+/// Pick the release asset matching the current OS and `backend`
+/// (cpu/cuda/vulkan/sycl/rocm/openvino). Falls back to the CPU build
+/// when the requested backend has no asset.
 pub fn pick_asset(names: &[String], backend: &str, tag: &str) -> Option<String> {
+    match std::env::consts::OS {
+        "macos" => macos_asset(names, tag),
+        "windows" => win_asset(names, backend, tag),
+        _ => ubuntu_asset(names, backend, tag),
+    }
+}
+
+/// Linux: llama-<tag>-bin-ubuntu-*<arch>.tar.gz (cpu build has no backend
+/// marker; the s390x/zdnn variants are not for this app).
+fn ubuntu_asset(names: &[String], backend: &str, tag: &str) -> Option<String> {
     let suffix = ubuntu_asset_suffix();
     let pre = format!("llama-{}-bin-ubuntu-", tag);
     let cpu = format!("{}{}.tar.gz", pre, suffix);
@@ -272,7 +378,62 @@ pub fn pick_asset(names: &[String], backend: &str, tag: &str) -> Option<String> 
     Some(pick.unwrap_or(cpu))
 }
 
-/// Download the Linux tarball for `tag` (e.g. b13368) with the given GPU
+/// Windows: llama-<tag>-bin-win-*<arch>.zip.
+fn win_asset(names: &[String], backend: &str, tag: &str) -> Option<String> {
+    let suffix = ubuntu_asset_suffix();
+    let pre = format!("llama-{}-bin-win-", tag);
+    let cpu = format!("{}cpu-{}.zip", pre, suffix);
+    let candidates: Vec<&String> = names
+        .iter()
+        .filter(|n| n.starts_with(&pre) && n.ends_with(&format!("-{}.zip", suffix)))
+        .collect();
+    let find = |sub: &str| {
+        candidates
+            .iter()
+            .find(|n| n.contains(sub))
+            .map(|n| n.to_string())
+    };
+    let pick = match backend {
+        "cuda" => find("cuda-13").or_else(|| find("cuda-12")),
+        "vulkan" => find("vulkan"),
+        "sycl" => find("sycl"),
+        "rocm" => find("rocm-"),
+        "openvino" => find("openvino"),
+        _ => None,
+    };
+    Some(pick.unwrap_or(cpu))
+}
+
+/// macOS: only Metal (arm64) builds are shipped.
+fn macos_asset(names: &[String], tag: &str) -> Option<String> {
+    let want = format!("llama-{}-bin-macos-arm64.tar.gz", tag);
+    if let Some(n) = names.iter().find(|n| **n == want) {
+        return Some(n.clone());
+    }
+    // older releases may name it differently
+    names.iter().find(|n| n.contains("-macos-")).cloned()
+}
+
+/// Name of the separate cudart runtime archive for a cuda asset.
+/// Linux names include the tag (cudart-llama-<tag>-...), Windows ones omit it
+/// (cudart-llama-bin-win-...).
+fn cudart_asset_name(names: &[String], asset: &str) -> Option<String> {
+    let direct = format!("cudart-{}", asset);
+    if names.contains(&direct) {
+        return Some(direct);
+    }
+    if let Some(rest) = asset.strip_prefix("llama-") {
+        if let Some((_, tail)) = rest.split_once("-bin-") {
+            let alt = format!("cudart-llama-bin-{}", tail);
+            if names.contains(&alt) {
+                return Some(alt);
+            }
+        }
+    }
+    None
+}
+
+/// Download the release archive for `tag` (e.g. b13368) with the given GPU
 /// backend (cpu/cuda/vulkan/sycl/rocm/openvino) and extract it into the
 /// runtime dir. Emits "runtime-install-progress" while downloading.
 pub async fn install_release(app: AppHandle, tag: &str, backend: Option<&str>) -> Result<(), String> {
@@ -288,23 +449,31 @@ pub async fn install_release(app: AppHandle, tag: &str, backend: Option<&str>) -
     .map_err(|e| e.to_string())?;
     let names: Vec<String> = rel.assets.iter().map(|a| a.name.clone()).collect();
     let asset = pick_asset(&names, backend, tag)
-        .ok_or_else(|| format!("release {} has no ubuntu asset for this architecture", tag))?;
+        .ok_or_else(|| format!("release {} has no {} asset for this system", tag, backend))?;
     let base = format!("https://github.com/ggml-org/llama.cpp/releases/download/{}", tag);
     let bytes = download_asset(&app, &client, &format!("{}/{}", base, asset)).await?;
     let dest = config::runtime_dir();
-    extract_tar_gz(&bytes, &dest)?;
+    extract_archive(&bytes, &asset, &dest)?;
     // cuda builds need the separate cudart runtime libs
     if backend == "cuda" {
-        let cudart = format!("cudart-{}", asset);
-        if names.contains(&cudart) {
+        if let Some(cudart) = cudart_asset_name(&names, &asset) {
             let bytes = download_asset(&app, &client, &format!("{}/{}", base, cudart)).await?;
-            extract_tar_gz(&bytes, &dest)?;
+            extract_archive(&bytes, &cudart, &dest)?;
         }
     }
     std::fs::write(install_tag_path(), tag).map_err(|e| e.to_string())?;
     std::fs::write(install_backend_path(), backend).map_err(|e| e.to_string())?;
     let _ = app.emit("runtime-install-progress", json!({ "done": 1, "total": 1 }));
     Ok(())
+}
+
+/// Extract a downloaded archive into dest based on its file name.
+fn extract_archive(bytes: &[u8], asset: &str, dest: &std::path::Path) -> Result<(), String> {
+    if asset.ends_with(".zip") {
+        extract_zip(bytes, dest)
+    } else {
+        extract_tar_gz(bytes, dest)
+    }
 }
 
 /// Download a release asset with progress events.
@@ -348,12 +517,60 @@ fn extract_tar_gz(bytes: &[u8], dest: &std::path::Path) -> Result<(), String> {
     Ok(())
 }
 
+/// Extract a zip, stripping the single top-level directory so files land
+/// directly in dest (same layout convention as the tarballs).
+fn extract_zip(bytes: &[u8], dest: &std::path::Path) -> Result<(), String> {
+    let mut archive = zip::ZipArchive::new(std::io::Cursor::new(bytes)).map_err(|e| e.to_string())?;
+    for i in 0..archive.len() {
+        let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+        // windows-zip entries use "/" separators; normalize to platform sep
+        let full = PathBuf::from(entry.name());
+        let rel: PathBuf = full.components().skip(1).collect();
+        if rel.as_os_str().is_empty() {
+            continue;
+        }
+        // zip-slip guard: never let an entry escape dest
+        if rel.components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        }) {
+            return Err(format!("zip entry {:?} would escape the runtime dir", entry.name()));
+        }
+        let target = dest.join(&rel);
+        // remove first so a running binary can be replaced
+        if target.is_file() {
+            std::fs::remove_file(&target).map_err(|e| e.to_string())?;
+        }
+        if entry.is_dir() {
+            std::fs::create_dir_all(&target).map_err(|e| e.to_string())?;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+        std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::testutil::{TempConfig, CONFIG_LOCK};
-    use std::io::Write;
-    use std::os::unix::fs::PermissionsExt;
+
+    /// Runtime binary name on the current platform.
+    fn bin_name() -> &'static str {
+        if cfg!(windows) {
+            "llama-server.exe"
+        } else {
+            "llama-server"
+        }
+    }
 
     /// Save PATH and restore it on drop. Caller must hold CONFIG_LOCK.
     struct PathGuard {
@@ -380,7 +597,11 @@ mod tests {
         }
     }
 
+    /// Write an executable file (unix: shell script + chmod).
+    #[cfg(unix)]
     fn write_exec(path: &std::path::Path, content: &str) {
+        use std::io::Write;
+        use std::os::unix::fs::PermissionsExt;
         let mut f = std::fs::File::create(path).unwrap();
         f.write_all(content.as_bytes()).unwrap();
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -436,7 +657,7 @@ mod tests {
         let _lock = CONFIG_LOCK.lock().unwrap();
         let _t = TempConfig::new();
         let _path = PathGuard::clear();
-        let top = config::runtime_dir().join("llama-server");
+        let top = config::runtime_dir().join(bin_name());
         std::fs::write(&top, b"").unwrap();
         assert_eq!(server_binary().unwrap(), top);
     }
@@ -446,7 +667,7 @@ mod tests {
         let _lock = CONFIG_LOCK.lock().unwrap();
         let _t = TempConfig::new();
         let _path = PathGuard::clear();
-        let bin = config::runtime_dir().join("bin").join("llama-server");
+        let bin = config::runtime_dir().join("bin").join(bin_name());
         std::fs::create_dir_all(bin.parent().unwrap()).unwrap();
         std::fs::write(&bin, b"").unwrap();
         assert_eq!(server_binary().unwrap(), bin);
@@ -458,7 +679,7 @@ mod tests {
         let _t = TempConfig::new();
         let fake_bin = _t.dir().join("fakebin");
         std::fs::create_dir_all(&fake_bin).unwrap();
-        let sys = fake_bin.join("llama-server");
+        let sys = fake_bin.join(bin_name());
         std::fs::write(&sys, b"").unwrap();
         let _path = PathGuard::set(fake_bin.to_str().unwrap());
         assert_eq!(server_binary().unwrap(), sys);
@@ -486,6 +707,7 @@ mod tests {
         assert_eq!(ubuntu_asset_suffix(), expected);
     }
 
+    #[cfg(target_os = "linux")]
     fn real_assets(tag: &str) -> Vec<String> {
         [
             "-x64",
@@ -509,6 +731,7 @@ mod tests {
         .collect()
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn pick_asset_backends() {
         // on non-x64 hosts pick_asset filters by arch suffix, so only assert
@@ -537,6 +760,82 @@ mod tests {
         }
     }
 
+    // ---- platform-neutral asset selection (pure fns, testable on any host) ----
+
+    #[test]
+    fn win_asset_picks_backend() {
+        let suffix = ubuntu_asset_suffix();
+        let tag = "b13368";
+        let cpu = format!("llama-{}-bin-win-cpu-{}.zip", tag, suffix);
+        let names: Vec<String> = [
+            &cpu,
+            &format!("llama-{}-bin-win-cuda-12.4-{}.zip", tag, suffix),
+            &format!("llama-{}-bin-win-cuda-13.5-{}.zip", tag, suffix),
+            &format!("llama-{}-bin-win-vulkan-{}.zip", tag, suffix),
+        ]
+        .iter()
+        .map(|s| s.to_string())
+        .collect();
+        assert_eq!(win_asset(&names, "cpu", tag).unwrap(), cpu);
+        // cuda prefers 13.x over 12.x
+        assert_eq!(
+            win_asset(&names, "cuda", tag).unwrap(),
+            format!("llama-{}-bin-win-cuda-13.5-{}.zip", tag, suffix)
+        );
+        // unknown backend falls back to cpu
+        assert_eq!(win_asset(&names, "tpu", tag).unwrap(), cpu);
+        // with only 12.x available, cuda picks it
+        let names12 = vec![
+            cpu.clone(),
+            format!("llama-{}-bin-win-cuda-12.4-{}.zip", tag, suffix),
+        ];
+        assert_eq!(
+            win_asset(&names12, "cuda", tag).unwrap(),
+            format!("llama-{}-bin-win-cuda-12.4-{}.zip", tag, suffix)
+        );
+    }
+
+    #[test]
+    fn macos_asset_exact_then_fallback() {
+        let names: Vec<String> = vec![
+            "llama-b13368-bin-macos-x64.tar.gz".into(),
+            "llama-b13368-bin-macos-arm64.tar.gz".into(),
+        ];
+        assert_eq!(
+            macos_asset(&names, "b13368").unwrap(),
+            "llama-b13368-bin-macos-arm64.tar.gz"
+        );
+        // exact name missing (wrong tag) -> any -macos- asset
+        let older: Vec<String> = vec!["llama-b9999-bin-macos-x64.tar.gz".into()];
+        assert_eq!(macos_asset(&older, "b13368").unwrap(), "llama-b9999-bin-macos-x64.tar.gz");
+        assert!(macos_asset(&[], "b13368").is_none());
+    }
+
+    #[test]
+    fn cudart_asset_name_both_schemes() {
+        // Linux scheme: cudart asset name includes the tag
+        let names: Vec<String> = vec![
+            "llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz".into(),
+            "cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz".into(),
+        ];
+        assert_eq!(
+            cudart_asset_name(&names, "llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz").unwrap(),
+            "cudart-llama-b13368-bin-ubuntu-cuda-13.5-x64.tar.gz"
+        );
+        // Windows scheme: cudart asset name omits the tag
+        let names: Vec<String> = vec![
+            "llama-b13368-bin-win-cuda-13.5-x64.zip".into(),
+            "cudart-llama-bin-win-cuda-13.5-x64.zip".into(),
+        ];
+        assert_eq!(
+            cudart_asset_name(&names, "llama-b13368-bin-win-cuda-13.5-x64.zip").unwrap(),
+            "cudart-llama-bin-win-cuda-13.5-x64.zip"
+        );
+        // no cudart companion -> None
+        assert!(cudart_asset_name(&[], "llama-b13368-bin-win-cpu-x64.zip").is_none());
+    }
+
+    #[cfg(unix)]
     #[test]
     fn read_version_first_line() {
         let _lock = CONFIG_LOCK.lock().unwrap();
@@ -554,6 +853,7 @@ mod tests {
         assert!(read_version(&_t.dir().join("nope")).is_none());
     }
 
+    #[cfg(unix)]
     #[test]
     fn current_runtime_custom_mode() {
         let _lock = CONFIG_LOCK.lock().unwrap();
@@ -594,6 +894,7 @@ mod tests {
         assert_eq!(installed_tag(), None);
     }
 
+    #[cfg(unix)]
     #[test]
     fn current_runtime_custom_hides_installed_tag() {
         let _lock = CONFIG_LOCK.lock().unwrap();
@@ -683,5 +984,62 @@ mod tests {
         let err = extract_tar_gz(b"not a gzip file at all", &dest).unwrap_err();
         // error should mention gzip or the archive, just assert it is an error
         assert!(!err.is_empty());
+    }
+
+    #[test]
+    fn extract_zip_strips_top_dir() {
+        let _lock = CONFIG_LOCK.lock().unwrap();
+        let _t = TempConfig::new();
+        let dest = _t.dir().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // build a zip in memory: topdir/llama-server.exe + topdir/lib/x.dll
+        let server_data = b"fake server bytes";
+        let lib_data = b"fake lib bytes";
+        let mut buf = Vec::new();
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("topdir/llama-server.exe", opts).unwrap();
+            w.write_all(server_data).unwrap();
+            w.start_file("topdir/lib/x.dll", opts).unwrap();
+            w.write_all(lib_data).unwrap();
+            w.finish().unwrap();
+        }
+
+        extract_zip(&buf, &dest).unwrap();
+
+        assert_eq!(
+            std::fs::read(dest.join("llama-server.exe")).unwrap(),
+            server_data
+        );
+        assert_eq!(
+            std::fs::read(dest.join("lib").join("x.dll")).unwrap(),
+            lib_data
+        );
+        assert!(!dest.join("topdir").exists());
+    }
+
+    #[test]
+    fn extract_zip_rejects_path_traversal() {
+        let _lock = CONFIG_LOCK.lock().unwrap();
+        let _t = TempConfig::new();
+        let dest = _t.dir().join("dest");
+        std::fs::create_dir_all(&dest).unwrap();
+
+        // entry that would resolve outside dest after stripping the top dir
+        let mut buf = Vec::new();
+        {
+            use std::io::Write;
+            let mut w = zip::ZipWriter::new(std::io::Cursor::new(&mut buf));
+            let opts = zip::write::SimpleFileOptions::default();
+            w.start_file("topdir/../../evil.txt", opts).unwrap();
+            w.write_all(b"evil").unwrap();
+            w.finish().unwrap();
+        }
+
+        assert!(extract_zip(&buf, &dest).is_err());
+        assert!(!_t.dir().join("evil.txt").exists());
     }
 }
