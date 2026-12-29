@@ -92,6 +92,28 @@ pub async fn download(app: AppHandle, repo_id: &str, file: &str) -> Result<PathB
     let dir = config::models_dir();
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     let dest = dir.join(file.replace('/', "__"));
+    let fname = dest
+        .file_name()
+        .unwrap_or_default()
+        .to_string_lossy()
+        .into_owned();
+    download_stream(repo_id, file, &dest, move |done, total| {
+        let _ = app.emit("download-progress", json!({
+            "file": fname, "done": done, "total": total,
+        }));
+    })
+    .await
+}
+
+/// Streaming download core, split from the Tauri event emission (same reason
+/// as the build_args/build_command split) so tests can call it without an
+/// AppHandle. `on_progress` receives (bytes done, total bytes) per chunk.
+pub async fn download_stream(
+    repo_id: &str,
+    file: &str,
+    dest: &std::path::Path,
+    mut on_progress: impl FnMut(u64, u64),
+) -> Result<PathBuf, String> {
     let url = format!(
         "https://huggingface.co/{}/resolve/main/{}",
         repo_id, file
@@ -111,17 +133,15 @@ pub async fn download(app: AppHandle, repo_id: &str, file: &str) -> Result<PathB
 
     let mut stream = resp.bytes_stream();
     let mut done: u64 = 0;
-    let mut file = std::fs::File::create(&dest).map_err(|e| e.to_string())?;
+    let mut f = std::fs::File::create(dest).map_err(|e| e.to_string())?;
     use std::io::Write;
     while let Some(chunk) = stream.next().await {
         let chunk = chunk.map_err(|e| e.to_string())?;
-        file.write_all(&chunk).map_err(|e| e.to_string())?;
+        f.write_all(&chunk).map_err(|e| e.to_string())?;
         done += chunk.len() as u64;
-        let _ = app.emit("download-progress", json!({
-            "file": dest.file_name().unwrap_or_default().to_string_lossy(), "done": done, "total": total,
-        }));
+        on_progress(done, total);
     }
-    Ok(dest)
+    Ok(dest.to_path_buf())
 }
 
 const MAX_SCAN_DEPTH: usize = 4;

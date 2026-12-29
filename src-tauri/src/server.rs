@@ -294,4 +294,139 @@ mod tests {
         assert_eq!(log_tail(state.clone(), 100).len(), 5);
         assert_eq!(log_tail(state.clone(), 0).len(), 0);
     }
+
+    /// End-to-end test of the autonomous setup chain: resolve the runtime
+    /// binary, find a small GGUF on Hugging Face, download it, spawn
+    /// llama-server on a dedicated test port and wait for /health.
+    ///
+    /// Deliberately uses the real user config (no TempConfig) so the
+    /// installed managed runtime is what gets exercised. Needs network and a
+    /// one-time ~560 MB download (cached under the temp dir across runs).
+    /// Run with:
+    ///   cargo test e2e_autonomous_setup -- --ignored --nocapture
+    #[test]
+    #[ignore = "network"]
+    fn e2e_autonomous_setup() {
+        use crate::models;
+        use std::time::{Duration, Instant};
+
+        // Hold the lock so a concurrent env-mutating test can't redirect
+        // XDG_CONFIG_HOME away from the real config mid-test.
+        let _lock = CONFIG_LOCK.lock().unwrap();
+        let rt = tokio::runtime::Runtime::new().unwrap();
+        rt.block_on(async {
+            // 1. Runtime resolution (managed runtime, else PATH fallback).
+            let bin = runtime::server_binary()
+                .expect("no llama-server found; install a runtime first");
+            println!("using llama-server: {}", bin.display());
+
+            // 2. Locate the model on Hugging Face.
+            const REPO: &str = "ggml-org/Qwen3.5-0.8B-GGUF";
+            const FILE: &str = "Qwen3.5-0.8B-Q4_0.gguf";
+            let hits = models::search("Qwen3.5-0.8B").await.unwrap();
+            assert!(
+                hits.iter().any(|h| h.id == REPO),
+                "search did not return {REPO}"
+            );
+            let files = models::list_files(REPO).await.unwrap();
+            let target = files
+                .iter()
+                .find(|f| f.path.ends_with(FILE))
+                .unwrap_or_else(|| panic!("{FILE} not listed in {REPO}"));
+            println!("found {} ({} bytes)", target.path, target.size);
+
+            // 3. Download to a stable temp location, reused across runs.
+            let dir = std::env::temp_dir().join("llama-desktop-e2e");
+            std::fs::create_dir_all(&dir).unwrap();
+            let dest = dir.join(FILE);
+            let cached = std::fs::metadata(&dest)
+                .map(|m| m.len() == target.size)
+                .unwrap_or(false);
+            if cached {
+                println!("reusing cached {}", dest.display());
+            } else {
+                use std::cell::Cell;
+                let last_pct = Cell::new(0u64);
+                println!("downloading {REPO}/{FILE}");
+                models::download_stream(REPO, &target.path, &dest, |done, total| {
+                    let pct = done * 100 / total.max(1);
+                    if pct / 10 > last_pct.get() {
+                        last_pct.set(pct / 10);
+                        println!("  {pct}% ({done} / {total} bytes)");
+                    }
+                })
+                .await
+                .unwrap();
+                assert_eq!(std::fs::metadata(&dest).unwrap().len(), target.size);
+                println!("download complete");
+            }
+
+            // 4. Build the server command exactly like the app does.
+            let profile = Profile {
+                name: "e2e".into(),
+                model: dest.to_string_lossy().into_owned(),
+                port: 18765,
+                ctx_size: 1024,
+                gpu_layers: -1,
+                threads: 0,
+                extra_args: String::new(),
+            };
+            let (bin2, mut cmd) = build_command(&profile).unwrap();
+            assert_eq!(bin2, bin);
+
+            // 5. Spawn and drain both pipes so they can't fill up and block
+            //    the server; print lines so --nocapture shows the boot log.
+            fn spawn_drain(r: impl tokio::io::AsyncRead + Unpin + Send + 'static) {
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(r);
+                    let mut line = String::new();
+                    use tokio::io::AsyncBufReadExt;
+                    loop {
+                        line.clear();
+                        match reader.read_line(&mut line).await {
+                            Ok(0) | Err(_) => break,
+                            Ok(_) => print!("{line}"),
+                        }
+                    }
+                });
+            }
+            let mut child = cmd.spawn().expect("failed to spawn llama-server");
+            if let Some(r) = child.stdout.take() {
+                spawn_drain(r);
+            }
+            if let Some(r) = child.stderr.take() {
+                spawn_drain(r);
+            }
+
+            // 6. Poll /health until the server reports ready.
+            let client = reqwest::Client::new();
+            let url = "http://127.0.0.1:18765/health";
+            let deadline = Instant::now() + Duration::from_secs(180);
+            loop {
+                if let Ok(Some(status)) = child.try_wait() {
+                    panic!("llama-server exited early: {status}");
+                }
+                if client.get(url).send().await.map(|r| r.status().is_success()).unwrap_or(false) {
+                    break;
+                }
+                if Instant::now() > deadline {
+                    panic!("llama-server did not report healthy within 180s");
+                }
+                tokio::time::sleep(Duration::from_millis(500)).await;
+            }
+            println!("server healthy at {url}");
+
+            // The OpenAI-compatible endpoint should answer too.
+            let resp = client
+                .get("http://127.0.0.1:18765/v1/models")
+                .send()
+                .await
+                .unwrap();
+            assert!(resp.status().is_success(), "/v1/models returned {}", resp.status());
+
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            println!("e2e ok");
+        });
+    }
 }
