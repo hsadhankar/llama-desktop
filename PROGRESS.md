@@ -89,13 +89,14 @@ cargo test -- --ignored    # network tests
 - [x] cargo test 42 pass + npm run build clean with all three features;
       manual UI verification passed (chat streaming, tray menu,
       close-to-tray, tray quit)
-- [ ] Autonomous setup test: app installs managed runtime (sycl on this box) +
-      downloads a small model + starts server by itself
-      → Use **Qwen/Qwen3.5-0.8B-GGUF** (Q4_0 quant, ~537 MB single file)
-      → Steps: run `npm run tauri dev`, verify runtime installs to sycl backend,
-      search HF for "Qwen3.5-0.8B", download Q4_0 GGUF, create test profile
-      (port 18765), start server, check log tail shows "loaded model", verify
-      `/health` returns OK at localhost:18765, stop server
+- [x] Autonomous setup test: implemented as ignored E2E Rust test
+      `server::tests::e2e_autonomous_setup` (run with
+      `cargo test e2e_autonomous_setup -- --ignored --nocapture`)
+      → Chain: `runtime::server_binary()` (managed sycl runtime) → HF search +
+      `list_files("ggml-org/Qwen3.5-0.8B-GGUF")` → `download_stream`
+      (Qwen3.5-0.8B-Q4_0.gguf, 563 MB, cached in /tmp/llama-desktop-e2e) →
+      `build_command` on port 18765 → spawn → poll `/health` → `/v1/models` →
+      kill. Passed in ~50s (42 unit tests + 5 ignored).
 - [x] git repo initialized (branch main); latest commit 87d5e66 (autostart +
       system tray + chat test panel); previous: d4fd92f (custom icons),
       ec8cef5 (UI redesign + external detection + GPU-aware install)
@@ -110,7 +111,8 @@ cargo test -- --ignored    # network tests
       → Upgrade installed app: sudo dpkg -i
       src-tauri/target/release/bundle/deb/llama-desktop_0.1.0_amd64.deb
       (apt refuses same-version reinstall)
-- [ ] Push to GitHub remote (needs gh auth or remote URL from user)
+- [x] Push to GitHub remote: public repo `hsadhankar/llama-desktop`, branch
+      main (created via gh CLI)
 
 ## Key design facts
 
